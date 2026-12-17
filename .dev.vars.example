@@ -1,0 +1,7 @@
+# Local development only. Replace with a random value in .dev.vars.
+APP_ENV=development
+BOOTSTRAP_TOKEN=replace-with-a-random-local-token-at-least-32-characters
+
+# Leave blank for local tests without Telegram integration.
+BOT_TOKEN=
+TELEGRAM_WEBHOOK_SECRET=

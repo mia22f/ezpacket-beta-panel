@@ -1,0 +1,30 @@
+{
+  "name": "ezpacket-beta-panel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local",
+    "build:obfuscated": "node scripts/build-obfuscated.mjs",
+    "db:migrate:local": "wrangler d1 migrations apply ezpacket-beta-panel-db --local",
+    "db:reset:local": "wrangler d1 reset ezpacket-beta-panel-db --local --yes && wrangler d1 migrations apply ezpacket-beta-panel-db --local",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.11.3",
+    "@cloudflare/workers-types": "^5.20261211.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.173.1",
+    "esbuild": "0.28.2"
+  },
+  "allowScripts": {
+    "workerd@1.20261208.1": true,
+    "esbuild@0.28.2": true
+  },
+  "description": "Persian RTL admin panel and Telegram bot on Cloudflare Workers and D1",
+  "license": "GPL-3.0-only"
+}

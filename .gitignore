@@ -1,0 +1,25 @@
+# Dependencies and generated output
+node_modules/
+artifacts/
+dist/
+coverage/
+
+# Wrangler local state and local database files
+.wrangler/
+*.sqlite
+*.sqlite3
+*.db
+
+# Local secrets and environment files
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.env
+.env.*
+!.env.example
+
+# Runtime and language caches
+*.log
+__pycache__/
+*.py[cod]
+.DS_Store
