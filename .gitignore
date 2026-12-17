@@ -9,6 +9,8 @@ coverage/
 *.sqlite
 *.sqlite3
 *.db
+# Local production config contains an account-specific D1 ID
+wrangler.production.jsonc
 
 # Local secrets and environment files
 .dev.vars
