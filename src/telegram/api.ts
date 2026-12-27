@@ -47,8 +47,8 @@ export async function telegramCall<T>(env: Env, method: string, params: Record<s
   try { body = await response.json() as typeof body; }
   catch { throw new ApiError(502, "TELEGRAM_BAD_RESPONSE", "پاسخ تلگرام قابل پردازش نبود."); }
   if (!response.ok || !body.ok || body.result === undefined) {
-    const description = typeof body.description === "string" ? body.description.slice(0, 300) : "";
-    console.warn(JSON.stringify({ event: "telegram_api_error", method, status: response.status, error_code: body.error_code, description }));
+    // Telegram descriptions can echo message text, including private subscription URLs.
+    console.warn(JSON.stringify({ event: "telegram_api_error", method, status: response.status, error_code: body.error_code }));
     throw new ApiError(502, "TELEGRAM_API_ERROR", "تلگرام عملیات را نپذیرفت؛ دسترسی ربات و تنظیمات را بررسی کنید.");
   }
   return body.result;

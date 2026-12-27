@@ -8,6 +8,7 @@ export interface Env {
   BOOTSTRAP_TOKEN?: string;
   SESSION_TTL_HOURS?: string;
   PUBLIC_BASE_URL?: string;
+  EZPACKET_PANEL_BASE_URL?: string;
 }
 
 export interface AdminIdentity {

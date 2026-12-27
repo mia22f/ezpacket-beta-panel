@@ -6,10 +6,11 @@ import { ensureTelegramUser, createOrder, createWalletTopup, reviewPayment } fro
 import { claimTicket, createTicket } from "../src/services/support";
 import { adjustWallet } from "../src/services/wallet";
 import { setupAdminGroup, sendAdminReceiptPrivate, sendAdminTopicMessage } from "../src/telegram/api";
-import { passwordHash } from "../src/security/auth";
+import { createSession, passwordHash } from "../src/security/auth";
 import { verifyPassword } from "../src/security/crypto";
 import initialMigration from "../migrations/0001_initial.sql?raw";
 import userConversationsMigration from "../migrations/0002_user_conversations.sql?raw";
+import orderConfigMigration from "../migrations/0003_order_config_assignments.sql?raw";
 
 const bindings = env as unknown as Env;
 const base = "https://ezpacket.test";
@@ -37,10 +38,10 @@ function authHeaders(method = "GET", withCsrf = true): Headers {
   if (method !== "GET" && withCsrf) headers.set("x-csrf-token", ownerCsrf);
   return headers;
 }
-function jsonRequest(path: string, method: string, body: unknown, withCsrf = true, cookie = ownerCookie, csrf = ownerCsrf) {
+function jsonRequest(path: string, method: string, body: unknown, withCsrf = true, cookie = ownerCookie, csrf = ownerCsrf, targetEnv: Env = bindings) {
   const headers = new Headers({ cookie, "content-type": "application/json" });
   if (method !== "GET" && withCsrf) headers.set("x-csrf-token", csrf);
-  return request(path, { method, headers, body: JSON.stringify(body) });
+  return request(path, { method, headers, body: JSON.stringify(body) }, targetEnv);
 }
 function telegramFetchMock() {
   let threadId = 500;
@@ -68,6 +69,9 @@ beforeAll(async () => {
     await bindings.DB.prepare(statement).run();
   }
   for (const statement of userConversationsMigration.split(";").map((part) => part.trim()).filter(Boolean)) {
+    await bindings.DB.prepare(statement).run();
+  }
+  for (const statement of orderConfigMigration.split(";").map((part) => part.trim()).filter(Boolean)) {
     await bindings.DB.prepare(statement).run();
   }
   const setupStatus = await request("/api/auth/setup-status");
@@ -334,6 +338,98 @@ describe("EZpacket_beta integration (local D1/Worker)", () => {
     expect(wallet?.balance).toBe(125);
     const ledger = await bindings.DB.prepare("SELECT COUNT(*) AS n FROM wallet_transactions WHERE payment_id=?").bind(topupId).first<{ n: number }>();
     expect(ledger?.n).toBe(1);
+  });
+
+  it("assigns existing UUIDs safely and delivers only to the buyer privately", async () => {
+    const notPaid = await createOrder(bindings, { userId, productId, configName: "Ef3", paymentMethod: "bank_transfer", idempotencyKey: "manual-config-pending-01" });
+    expect((await jsonRequest(`/api/admin/orders/${notPaid.orderId}/config`, "POST", { config_uuid: "123e4567-e89b-12d3-a456-426614174000" })).status).toBe(409);
+    const paid = await createOrder(bindings, { userId, productId, configName: "Gh4", paymentMethod: "bank_transfer", idempotencyKey: "manual-config-paid-01" });
+    await bindings.DB.prepare("UPDATE orders SET status='paid_ready' WHERE id=?").bind(paid.orderId).run();
+    const otherPaid = await createOrder(bindings, { userId, productId, configName: "Ij5", paymentMethod: "bank_transfer", idempotencyKey: "manual-config-paid-02" });
+    await bindings.DB.prepare("UPDATE orders SET status='paid_ready' WHERE id=?").bind(otherPaid.orderId).run();
+    const path = `/api/admin/orders/${paid.orderId}/config`;
+    expect((await jsonRequest(path, "POST", { config_uuid: "not-a-uuid" })).status).toBe(400);
+    expect((await request(path, { method: "POST", headers: new Headers({ cookie: ownerCookie, "content-type": "application/json" }), body: JSON.stringify({ config_uuid: "123e4567-e89b-12d3-a456-426614174000" }) })).status).toBe(403);
+    expect((await request(path, { method: "POST", headers: new Headers({ "content-type": "application/json" }), body: JSON.stringify({ config_uuid: "123e4567-e89b-12d3-a456-426614174000" }) })).status).toBe(401);
+
+    const limitedId = "adm_manual_no_orders_write";
+    await bindings.DB.prepare("INSERT INTO admins(id,login_name,display_name,password_hash,active,is_owner) VALUES(?,?,?,?,1,0)")
+      .bind(limitedId, "manual_config_limited", "مدیر محدود", await passwordHash("TEST_ONLY_LimitedPass_932!")).run();
+    const limitedRole = "role_manual_config_limited";
+    await bindings.DB.prepare("INSERT INTO roles(id,name,title_fa) VALUES(?,?,?)").bind(limitedRole, "manual_config_limited", "مدیر محدود").run();
+    await bindings.DB.prepare("INSERT INTO role_permissions(role_id,permission_id) SELECT ?,id FROM permissions WHERE name='orders.read'").bind(limitedRole).run();
+    await bindings.DB.prepare("INSERT INTO admin_roles(admin_id,role_id) VALUES(?,?)").bind(limitedId, limitedRole).run();
+    const limitedSession = await createSession(bindings, limitedId);
+    const limitedCookie = `ez_session=${limitedSession.token}; ez_csrf=${limitedSession.csrf}`;
+    expect((await request(path, { method: "GET", headers: new Headers({ cookie: limitedCookie }) })).status).toBe(403);
+
+    const uuid = "123e4567-e89b-12d3-a456-426614174000";
+    const { calls } = telegramFetchMock();
+    const configuredEnv = { ...bindings, BOT_TOKEN: "local-test-token", EZPACKET_PANEL_BASE_URL: "https://panel.example" } as Env;
+    const assigned = await jsonRequest(path, "POST", { config_uuid: uuid }, true, ownerCookie, ownerCsrf, configuredEnv);
+    expect(assigned.status).toBe(200);
+    expect(await assigned.json()).toMatchObject({ config_uuid: uuid, subscription_url: `https://panel.example/link/${uuid}`, delivery_status: "sent" });
+    const firstSends = calls.filter((call) => call.method === "sendMessage");
+    expect(firstSends).toHaveLength(1);
+    expect(firstSends[0]?.payload.chat_id).toBe("987654322");
+    expect(firstSends[0]?.payload.message_thread_id).toBeUndefined();
+    expect(firstSends[0]?.payload.text).toContain(`/link/${uuid}`);
+    expect((await jsonRequest(path, "POST", { config_uuid: uuid }, true, ownerCookie, ownerCsrf, configuredEnv)).status).toBe(200);
+    expect(calls.filter((call) => call.method === "sendMessage")).toHaveLength(1);
+    expect((await jsonRequest(`/api/admin/orders/${otherPaid.orderId}/config`, "POST", { config_uuid: uuid }, true, ownerCookie, ownerCsrf, configuredEnv)).status).toBe(409);
+    expect((await jsonRequest(path, "POST", { config_uuid: "223e4567-e89b-12d3-a456-426614174000" }, true, ownerCookie, ownerCsrf, configuredEnv)).status).toBe(409);
+    const publicList = await request("/api/admin/orders", { headers: authHeaders() });
+    const publicText = await publicList.text();
+    expect(publicText).not.toContain(uuid);
+    const audit = await bindings.DB.prepare("SELECT details_json FROM audit_logs WHERE event_type='order.config.assign' AND target_id=?").bind(paid.orderId).first<{ details_json: string }>();
+    expect(audit?.details_json).not.toContain(uuid);
+    expect(audit?.details_json).toBe("{}");
+    vi.unstubAllGlobals();
+  });
+
+  it("delivers and audits only once when the same config UUID is assigned concurrently", async () => {
+    const paid = await createOrder(bindings, { userId, productId, configName: "Mn7", paymentMethod: "bank_transfer", idempotencyKey: "manual-config-race-01" });
+    await bindings.DB.prepare("UPDATE orders SET status='paid_ready' WHERE id=?").bind(paid.orderId).run();
+    const uuid = "423e4567-e89b-12d3-a456-426614174000";
+    const { calls } = telegramFetchMock();
+    const configuredEnv = { ...bindings, BOT_TOKEN: "local-test-token", EZPACKET_PANEL_BASE_URL: "https://panel.example" } as Env;
+    const path = `/api/admin/orders/${paid.orderId}/config`;
+
+    const responses = await Promise.all([
+      jsonRequest(path, "POST", { config_uuid: uuid }, true, ownerCookie, ownerCsrf, configuredEnv),
+      jsonRequest(path, "POST", { config_uuid: uuid }, true, ownerCookie, ownerCsrf, configuredEnv),
+    ]);
+    expect(responses.map((response) => response.status)).toEqual([200, 200]);
+    expect(await Promise.all(responses.map((response) => response.json()))).toEqual([
+      expect.objectContaining({ config_uuid: uuid }),
+      expect.objectContaining({ config_uuid: uuid }),
+    ]);
+    expect(calls.filter((call) => call.method === "sendMessage")).toHaveLength(1);
+    expect(calls.filter((call) => call.method === "sendMessage")[0]?.payload.chat_id).toBe("987654322");
+    expect(await bindings.DB.prepare("SELECT COUNT(*) AS n FROM order_config_assignments WHERE order_id=?").bind(paid.orderId).first<{ n: number }>().then((row) => row?.n)).toBe(1);
+    expect(await bindings.DB.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE event_type='order.config.assign' AND target_id=?").bind(paid.orderId).first<{ n: number }>().then((row) => row?.n)).toBe(1);
+    vi.unstubAllGlobals();
+  });
+
+  it("stores delivery failures, falls back without an HTTPS origin, and retries explicitly", async () => {
+    const paid = await createOrder(bindings, { userId, productId, configName: "Kl6", paymentMethod: "bank_transfer", idempotencyKey: "manual-config-retry-01" });
+    await bindings.DB.prepare("UPDATE orders SET status='paid_ready' WHERE id=?").bind(paid.orderId).run();
+    const uuid = "323e4567-e89b-12d3-a456-426614174000";
+    let sends = 0;
+    const mock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sends++;
+      const payload = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+      return new Response(JSON.stringify(sends === 1 ? { ok: false, description: "mock failure" } : { ok: true, result: { message_id: 1, chat: { id: 987654322, type: "private" }, text: payload.text } }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", mock);
+    const brokenEnv = { ...bindings, BOT_TOKEN: "local-test-token", EZPACKET_PANEL_BASE_URL: "http://not-https.example/path" } as Env;
+    const assigned = await jsonRequest(`/api/admin/orders/${paid.orderId}/config`, "POST", { config_uuid: uuid }, true, ownerCookie, ownerCsrf, brokenEnv);
+    expect(await assigned.json()).toMatchObject({ config_uuid: uuid, subscription_url: null, url_configured: false, delivery_status: "failed" });
+    expect(String((JSON.parse(String(mock.mock.calls[0]?.[1]?.body || "{}")) as Record<string, unknown>).text)).toBe(`توکن کانفیگ شما:\n${uuid}`);
+    const retried = await jsonRequest(`/api/admin/orders/${paid.orderId}/config/retry`, "POST", {}, true, ownerCookie, ownerCsrf, brokenEnv);
+    expect(await retried.json()).toMatchObject({ delivery_status: "sent", subscription_url: null, delivery_attempts: 2 });
+    expect(sends).toBe(2);
+    vi.unstubAllGlobals();
   });
 
   it("debites a wallet purchase once and keeps one audit record per idempotent adjustment", async () => {
