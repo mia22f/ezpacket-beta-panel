@@ -1,6 +1,9 @@
 import type { Env } from "./types";
 import { handleAuth } from "./api/auth";
 import { handleAdminApi } from "./api/admin";
+import { handleStoreApi } from "./api/store";
+import { handleUltraApi } from "./api/ultra";
+import { handlePanelApi } from "./api/panel";
 import { handlePublicApi } from "./api/public";
 import { handleTelegramWebhook } from "./api/telegram-webhook";
 import { first } from "./db";
@@ -58,6 +61,12 @@ export default {
 
       const auth = await handleAuth(request, env, url.pathname, id);
       if (auth) return secure(auth, env);
+      const store = await handleStoreApi(request, env, url.pathname, id);
+      if (store) return secure(store, env);
+      const ultra = await handleUltraApi(request, env, url.pathname, id);
+      if (ultra) return secure(ultra, env);
+      const panel = await handlePanelApi(request, env, url.pathname, id);
+      if (panel) return secure(panel, env);
       const admin = await handleAdminApi(request, env, url.pathname, id);
       if (admin) return secure(admin, env);
       const publicResponse = await handlePublicApi(env, url.pathname);

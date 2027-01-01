@@ -11,6 +11,10 @@ import { verifyPassword } from "../src/security/crypto";
 import initialMigration from "../migrations/0001_initial.sql?raw";
 import userConversationsMigration from "../migrations/0002_user_conversations.sql?raw";
 import orderConfigMigration from "../migrations/0003_order_config_assignments.sql?raw";
+import storeMigration from "../migrations/0004_store_submissions.sql?raw";
+import provisioningMigration from "../migrations/0005_store_provisioning.sql?raw";
+import createClaimsMigration from "../migrations/0008_store_provisioning_create_claims.sql?raw";
+import { applySubmission, getPayoutProfile, runSubmissionProbe, submitCredential } from "../src/services/store";
 
 const bindings = env as unknown as Env;
 const base = "https://ezpacket.test";
@@ -41,7 +45,7 @@ function authHeaders(method = "GET", withCsrf = true): Headers {
 function jsonRequest(path: string, method: string, body: unknown, withCsrf = true, cookie = ownerCookie, csrf = ownerCsrf, targetEnv: Env = bindings) {
   const headers = new Headers({ cookie, "content-type": "application/json" });
   if (method !== "GET" && withCsrf) headers.set("x-csrf-token", csrf);
-  return request(path, { method, headers, body: JSON.stringify(body) }, targetEnv);
+  return request(path, { method, headers, body: method === "GET" || method === "HEAD" ? undefined : JSON.stringify(body) }, targetEnv);
 }
 function telegramFetchMock() {
   let threadId = 500;
@@ -73,6 +77,14 @@ beforeAll(async () => {
   }
   for (const statement of orderConfigMigration.split(";").map((part) => part.trim()).filter(Boolean)) {
     await bindings.DB.prepare(statement).run();
+  }
+  for (const statement of storeMigration.split(";").map((part) => part.trim()).filter(Boolean)) {
+    await bindings.DB.prepare(statement).run();
+  }
+  for (const migration of [provisioningMigration, createClaimsMigration]) {
+    for (const statement of migration.split(";").map((part) => part.trim()).filter(Boolean)) {
+      await bindings.DB.prepare(statement).run();
+    }
   }
   const setupStatus = await request("/api/auth/setup-status");
   expect(await setupStatus.json()).toEqual({ setup_required: true, setup_enabled: true });
@@ -117,6 +129,31 @@ beforeAll(async () => {
 afterAll(() => { vi.unstubAllGlobals(); });
 
 describe("EZpacket_beta integration (local D1/Worker)", () => {
+  it("allows only one remote create POST for simultaneous apply calls", async () => {
+    const localEnv = { DB: bindings.DB, STORE_CREDENTIAL_ENCRYPTION_KEY: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", STORE_API_BASE_URL: "https://store-mock.invalid", STORE_API_ALLOWED_HOSTS: "store-mock.invalid" } as Env;
+    const submitted = await submitCredential(localEnv, ownerId, "TEST_ONLY_ConcurrentApplyCredential_81cd");
+    await bindings.DB.prepare("UPDATE store_submissions SET status='approved' WHERE id=?").bind(submitted.id).run();
+    const config = { inbound_ids: ["inbound-test"], username: "service_test", protocol: "vless", traffic_limit_gb: 0, expire_days: 0, concurrent_connections: 0, speed_limit_mbps: 0 };
+    let createPosts = 0;
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "GET") return new Response(JSON.stringify({ inbounds: [{ id: "inbound-test", name: "test", protocol: "vless", enabled: true }] }), { status: 200 });
+      createPosts++;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return new Response(JSON.stringify({ user_id: "remote-user-1", subscription_id: "remote-sub-1", subscription_url: "/link/TEST_only_token" }), { status: 200 });
+    });
+    const outcomes = await Promise.allSettled([
+      applySubmission(localEnv, ownerId, submitted.id, config, fetcher),
+      applySubmission(localEnv, ownerId, submitted.id, config, fetcher),
+    ]);
+    expect(createPosts).toBe(1);
+    expect(outcomes.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(outcomes.filter((result) => result.status === "rejected")).toHaveLength(1);
+    const rejected = outcomes.find((result) => result.status === "rejected") as PromiseRejectedResult;
+    expect(rejected.reason).toMatchObject({ code: "STORE_CREATE_IN_PROGRESS" });
+    const saved = await bindings.DB.prepare("SELECT user_id,status FROM store_provisioning WHERE submission_id=?").bind(submitted.id).first<{ user_id: string; status: string }>();
+    expect(saved).toEqual({ user_id: "remote-user-1", status: "created" });
+  });
+
   it("exposes one-time setup only before the first admin and rejects repeat bootstrap", async () => {
     const status = await request("/api/auth/setup-status");
     expect(await status.json()).toEqual({ setup_required: false, setup_enabled: false });
@@ -848,5 +885,114 @@ describe("EZpacket_beta integration (local D1/Worker)", () => {
       .bind(ticket.id).first<{ n: number }>().then((row) => row?.n)).toBe(1);
     expect(calls.some((call) => call.method === "sendMessage" && String(call.payload.text).includes("مسئولیت تیکت به"))).toBe(true);
     vi.unstubAllGlobals();
+  });
+
+  it("isolates store managers, encrypts credentials and payouts, enforces CSRF, history, duplicate and atomic monthly quota", async () => {
+    const storeEnv = { ...bindings, STORE_CREDENTIAL_ENCRYPTION_KEY: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", STORE_PAYOUT_ENCRYPTION_KEY: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", STORE_API_BASE_URL: "https://store-mock.invalid", STORE_API_ALLOWED_HOSTS: "store-mock.invalid" } as Env;
+    await expect(submitCredential(bindings, ownerId, "TEST_ONLY_MissingKeyCredential_001")).rejects.toMatchObject({ code: "STORE_ENCRYPTION_UNAVAILABLE" });
+    const managerId = "adm_store_manager_fixture";
+    const owner = await bindings.DB.prepare("SELECT password_hash FROM admins WHERE id=?").bind(ownerId).first<{ password_hash: string }>();
+    await bindings.DB.prepare("INSERT INTO admins(id,login_name,display_name,password_hash,active,is_owner) VALUES(?,?,?,?,1,0)")
+      .bind(managerId, "store_manager_fixture", "مدیر آزمون فروشگاه", owner!.password_hash).run();
+    const managerSession = await createSession(storeEnv, managerId);
+    const managerCookie = `ez_session=${managerSession.token}; ez_csrf=${managerSession.csrf}`;
+
+    const secret = "TEST_ONLY_ManagerStoreBearer_001122334455";
+    const managerCreate = await jsonRequest("/api/admin/store/submissions", "POST", { credential: secret }, true, managerCookie, managerSession.csrf, storeEnv);
+    expect(managerCreate.status).toBe(201);
+    const managerSubmission = await managerCreate.json() as { id: string };
+    const persisted = await bindings.DB.prepare("SELECT credential_ciphertext,credential_iv,credential_fingerprint,status FROM store_submissions WHERE id=?")
+      .bind(managerSubmission.id).first<{ credential_ciphertext: string; credential_iv: string; credential_fingerprint: string; status: string }>();
+    expect(persisted?.credential_ciphertext).not.toContain(secret);
+    expect(persisted?.credential_iv).toBeTruthy();
+    expect(persisted?.status).toBe("pending");
+    const selfList = await jsonRequest("/api/admin/store/submissions?admin_id=someone_else", "GET", {}, true, managerCookie, managerSession.csrf, storeEnv);
+    const selfData = await selfList.json() as { submissions: Array<{ id: string }>; quota: Array<{ admin_id: string; approved_this_month: number }> };
+    expect(selfData.submissions.map((item) => item.id)).toEqual([managerSubmission.id]);
+    expect(selfData.quota.map((item) => item.admin_id)).toEqual([managerId]);
+    expect(selfData.quota[0]?.approved_this_month).toBe(0);
+    const ownProfile = await submitCredential(storeEnv, ownerId, "TEST_ONLY_OwnerStoreBearer_AABBCCDDEEFF");
+    const managerCipher = await bindings.DB.prepare("SELECT credential_ciphertext,credential_iv FROM store_submissions WHERE id=?").bind(managerSubmission.id).first<{ credential_ciphertext: string; credential_iv: string }>();
+    await bindings.DB.prepare("UPDATE store_submissions SET credential_ciphertext=?,credential_iv=? WHERE id=?").bind(managerCipher!.credential_ciphertext, managerCipher!.credential_iv, ownProfile.id).run();
+    await expect(runSubmissionProbe(storeEnv, ownerId, ownProfile.id, vi.fn())).rejects.toMatchObject({ code: "STORE_ENCRYPTION_UNAVAILABLE" });
+    const managerProbe = await jsonRequest(`/api/admin/store/submissions/${managerSubmission.id}/probe`, "POST", {}, true, managerCookie, managerSession.csrf, storeEnv);
+    expect(managerProbe.status).toBe(403);
+    const managerHistory = await jsonRequest(`/api/admin/store/submissions/${managerSubmission.id}/history`, "GET", {}, true, managerCookie, managerSession.csrf, storeEnv);
+    expect((await managerHistory.json() as { history: Array<{ event_type: string }> }).history[0]?.event_type).toBe("submitted");
+    expect((await jsonRequest("/api/admin/store/submissions", "GET", {}, true, "")).status).toBe(401);
+    expect((await jsonRequest("/api/admin/store/submissions", "POST", { credential: "TEST_ONLY_NoCsrf_Credential_123456" }, false)).status).toBe(403);
+    const duplicate = await jsonRequest("/api/admin/store/submissions", "POST", { credential: secret }, true, managerCookie, managerSession.csrf, storeEnv);
+    expect(duplicate.status).toBe(409);
+
+    const payoutSecret = "4242424242424242";
+    const payoutSave = await jsonRequest("/api/admin/store/payout-profile", "POST", { first_name: "آزمون", last_name: "مدیر", card_number: payoutSecret }, true, managerCookie, managerSession.csrf, storeEnv);
+    expect(payoutSave.status).toBe(200);
+    expect(await payoutSave.text()).not.toContain(payoutSecret);
+    const payoutStored = await bindings.DB.prepare("SELECT ciphertext FROM store_payout_profiles WHERE admin_id=?").bind(managerId).first<{ ciphertext: string }>();
+    expect(payoutStored?.ciphertext).not.toContain(payoutSecret);
+    const managerPayout = await jsonRequest(`/api/admin/store/payout-profile/${managerId}`, "GET", {}, true, managerCookie, managerSession.csrf, storeEnv);
+    expect(managerPayout.status).toBe(403);
+    const ownerPayout = await jsonRequest(`/api/admin/store/payout-profile/${managerId}`, "GET", {}, true, ownerCookie, ownerCsrf, storeEnv);
+    expect(await ownerPayout.json()).toMatchObject({ profile: { card_number: payoutSecret } });
+    const ownerPayoutSave = await jsonRequest("/api/admin/store/payout-profile", "POST", { first_name: "مالک", last_name: "آزمون", card_number: "1111222233334444" }, true, ownerCookie, ownerCsrf, storeEnv);
+    expect(ownerPayoutSave.status).toBe(200);
+    const managerPayoutCipher = await bindings.DB.prepare("SELECT ciphertext,iv FROM store_payout_profiles WHERE admin_id=?").bind(managerId).first<{ ciphertext: string; iv: string }>();
+    await bindings.DB.prepare("UPDATE store_payout_profiles SET ciphertext=?,iv=? WHERE admin_id=?").bind(managerPayoutCipher!.ciphertext, managerPayoutCipher!.iv, ownerId).run();
+    await expect(getPayoutProfile(storeEnv, ownerId)).rejects.toMatchObject({ code: "STORE_ENCRYPTION_UNAVAILABLE" });
+
+    const mockSuccess = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => new Response(JSON.stringify(init?.method === "GET" ? { inbounds: [{ id: "test-in", name: "test inbound", protocol: "vless", enabled: true }] } : { ok: true }), { status: 200 }));
+    const mockFailure = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => new Response(JSON.stringify(init?.method === "GET" ? { inbounds: [{ id: "test-in", name: "test inbound", protocol: "vless", enabled: true }] } : { ok: false }), { status: 200 }));
+    const now = new Date().toISOString();
+    const seedApproved = async (adminId: string, prefix: string, n: number) => {
+      const statements: D1PreparedStatement[] = [];
+      for (let index = 0; index < n; index++) statements.push(bindings.DB.prepare("INSERT INTO store_submissions(id,admin_id,credential_ciphertext,credential_iv,credential_fingerprint,status,probe_outcome,submitted_at,approved_at,updated_at) VALUES(?,?, 'fake-ciphertext','fake-iv',?,'approved','success',?,?,?)")
+        .bind(`${prefix}_${index}`, adminId, `${prefix}_fingerprint_${index}`, now, now, now));
+      await bindings.DB.batch(statements);
+    };
+    await seedApproved(ownerId, "store_cap_owner", 100);
+    const capId = (await submitCredential(storeEnv, ownerId, "TEST_ONLY_QuotaOwnerCredential_001" )).id;
+    let finishProbe!: () => void;
+    const waitForProbe = new Promise<void>((resolve) => { finishProbe = resolve; });
+    let probeStarted!: () => void;
+    const started = new Promise<void>((resolve) => { probeStarted = resolve; });
+    const heldFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "GET") return new Response(JSON.stringify({ inbounds: [{ id: "test-in", name: "test inbound", protocol: "vless", enabled: true }] }), { status: 200 });
+      probeStarted(); await waitForProbe; return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    const firstProbe = runSubmissionProbe(storeEnv, ownerId, capId, heldFetch);
+    await started;
+    expect(await runSubmissionProbe(storeEnv, ownerId, capId, heldFetch)).toMatchObject({ status: "pending", outcome: "in_progress" });
+    finishProbe();
+    await firstProbe;
+    const capResult = await runSubmissionProbe(storeEnv, ownerId, capId, mockSuccess);
+    expect(capResult).toMatchObject({ status: "pending", outcome: "failed" });
+    expect(mockSuccess).toHaveBeenCalledTimes(2);
+    const rejectedId = (await submitCredential(storeEnv, ownerId, "TEST_ONLY_RejectedOwnerCredential_002")).id;
+    expect((await runSubmissionProbe(storeEnv, ownerId, rejectedId, mockFailure)).status).toBe("rejected");
+
+    await seedApproved(managerId, "store_cap_manager", 99);
+    const uncertainId = (await submitCredential(storeEnv, managerId, "TEST_ONLY_ManagerUncertainCredential_005")).id;
+    const ambiguous = vi.fn(async () => new Response(JSON.stringify({ inbounds: null }), { status: 200 }));
+    expect(await runSubmissionProbe(storeEnv, ownerId, uncertainId, ambiguous)).toMatchObject({ status: "pending", outcome: "uncertain" });
+    expect(ambiguous).toHaveBeenCalledTimes(1);
+    const uncertainAfterPostId = (await submitCredential(storeEnv, managerId, "TEST_ONLY_ManagerProbePostUncertain_006")).id;
+    let probeRequests = 0;
+    const uncertainAfterPost = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      probeRequests++;
+      return init?.method === "GET"
+        ? new Response(JSON.stringify({ inbounds: [{ id: "test-in", name: "test inbound", protocol: "vless", enabled: true }] }), { status: 200 })
+        : new Response("not-json", { status: 200 });
+    });
+    expect(await runSubmissionProbe(storeEnv, ownerId, uncertainAfterPostId, uncertainAfterPost)).toMatchObject({ status: "pending", outcome: "uncertain" });
+    expect(await runSubmissionProbe(storeEnv, ownerId, uncertainAfterPostId, uncertainAfterPost)).toMatchObject({ status: "pending", outcome: "uncertain" });
+    expect(probeRequests).toBe(2);
+    expect(await bindings.DB.prepare("SELECT COUNT(*) AS total FROM store_submissions WHERE admin_id=? AND status='approved' AND strftime('%Y-%m',approved_at)=strftime('%Y-%m','now')")
+      .bind(managerId).first<{ total: number }>().then((row) => row?.total)).toBe(99);
+    const pendingIds = ["TEST_ONLY_ManagerConcurrentCredential_003", "TEST_ONLY_ManagerConcurrentCredential_004"];
+    const submissions = await Promise.all(pendingIds.map((credential) => submitCredential(storeEnv, managerId, credential)));
+    const concurrent = await Promise.all(submissions.map((submission) => runSubmissionProbe(storeEnv, ownerId, submission.id, mockSuccess)));
+    expect(concurrent.filter((result) => result.status === "approved")).toHaveLength(1);
+    expect(await bindings.DB.prepare("SELECT COUNT(*) AS total FROM store_submissions WHERE admin_id=? AND status='approved' AND strftime('%Y-%m',approved_at)=strftime('%Y-%m','now')")
+      .bind(managerId).first<{ total: number }>().then((row) => row?.total)).toBe(100);
   });
 });

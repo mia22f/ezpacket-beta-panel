@@ -9,6 +9,11 @@ export interface Env {
   SESSION_TTL_HOURS?: string;
   PUBLIC_BASE_URL?: string;
   EZPACKET_PANEL_BASE_URL?: string;
+  STORE_API_BASE_URL?: string;
+  STORE_API_ALLOWED_HOSTS?: string;
+  STORE_CREDENTIAL_ENCRYPTION_KEY?: string;
+  STORE_PAYOUT_ENCRYPTION_KEY?: string;
+  ULTRA_API_TOKEN_ENCRYPTION_KEY?: string;
 }
 
 export interface AdminIdentity {

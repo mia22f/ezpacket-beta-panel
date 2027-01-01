@@ -5,3 +5,13 @@ BOOTSTRAP_TOKEN=replace-with-a-random-local-token-at-least-32-characters
 # Leave blank for local tests without Telegram integration.
 BOT_TOKEN=
 TELEGRAM_WEBHOOK_SECRET=
+
+# Store integration stays disabled until a trusted base URL is configured.
+STORE_API_BASE_URL=
+# Exact lowercase hostnames, comma-separated; no wildcards. Both settings are required.
+STORE_API_ALLOWED_HOSTS=
+# Base64/Base64URL encoding of independent random 32-byte AES-GCM keys.
+# Configure real values as Worker secrets; never commit them.
+STORE_CREDENTIAL_ENCRYPTION_KEY=
+STORE_PAYOUT_ENCRYPTION_KEY=
+ULTRA_API_TOKEN_ENCRYPTION_KEY=

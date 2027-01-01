@@ -22,8 +22,8 @@
   };
   const badge = (value) => {
     const label = String(value || "نامشخص");
-    const translations = { active: "فعال", blocked: "مسدود", pending_payment: "در انتظار پرداخت", awaiting_review: "در انتظار بررسی", paid_ready: "آمادهٔ اتصال", pending_review: "در انتظار بررسی", awaiting_receipt: "در انتظار رسید", approved: "تأییدشده", rejected: "ردشده", cancelled: "لغوشده", open: "باز", claimed: "در حال رسیدگی", closed: "بسته", success: "موفق", failed: "ناموفق", adjustment: "اصلاح", credit: "افزایش", debit: "کاهش", active: "فعال", inactive: "غیرفعال" };
-    const color = /approved|paid_ready|active|open|success|فعال|تأیید/i.test(label) ? "green" : /rejected|cancelled|closed|failed|blocked|رد|بسته/i.test(label) ? "red" : /pending|awaiting|claimed|در انتظار/i.test(label) ? "yellow" : "blue";
+    const translations = { created: "ساخته‌شده", configured: "کانفیگ‌شده", sold: "فروخته‌شده", expired: "منقضی", broken: "خراب", active: "فعال", blocked: "مسدود", pending_payment: "در انتظار پرداخت", awaiting_review: "در انتظار بررسی", paid_ready: "آمادهٔ اتصال", pending_review: "در انتظار بررسی", awaiting_receipt: "در انتظار رسید", approved: "تأییدشده", rejected: "ردشده", cancelled: "لغوشده", open: "باز", claimed: "در حال رسیدگی", closed: "بسته", success: "موفق", failed: "ناموفق", adjustment: "اصلاح", credit: "افزایش", debit: "کاهش", active: "فعال", inactive: "غیرفعال" };
+    const color = /approved|paid_ready|active|open|success|configured|sold|فعال|تأیید|کانفیگ|فروخته/i.test(label) ? "green" : /rejected|cancelled|closed|failed|blocked|expired|broken|رد|بسته|منقضی|خراب/i.test(label) ? "red" : /pending|awaiting|claimed|در انتظار/i.test(label) ? "yellow" : "blue";
     return `<span class="badge ${color}">${esc(translations[label] || label.replaceAll("_", " "))}</span>`;
   };
   const showError = (message = "درخواست انجام نشد؛ اطلاعات یا سطح دسترسی را بررسی کنید.") => {
@@ -81,7 +81,7 @@
     $("#userAvatar").textContent = $("#userName").textContent.slice(0, 1);
     document.querySelectorAll(".nav [data-section]").forEach((button) => {
       const permissions = { overview: "dashboard.read", users: "users.read", products: "products.read", orders: "orders.read", wallets: "wallets.read", referrals: "referrals.read", payments: "payments.read", support: "support.read", settings: "settings.read", audit: "audit.read", management: "roles.manage" };
-      button.classList.toggle("hidden", !can(permissions[button.dataset.section]));
+      button.classList.toggle("hidden", button.dataset.section === "api-tokens" ? state.admin?.is_owner !== true : (button.dataset.section !== "store" && !can(permissions[button.dataset.section])));
     });
     $("#newProductBtn").classList.toggle("hidden", !can("products.write"));
     $("[data-management-nav]")?.classList.toggle("hidden", !can("roles.manage"));
@@ -90,6 +90,21 @@
     loadSection(can("dashboard.read") ? "overview" : document.querySelector(".nav [data-section]:not(.hidden)")?.dataset.section || "overview");
   }
 
+  async function checkReleaseNotice() {
+    try {
+      const current = [0, 1, 0];
+      const response = await fetch("/update-manifest.json", { credentials: "same-origin", cache: "no-store" });
+      if (!response.ok) return;
+      const manifest = await response.json();
+      if (!manifest || typeof manifest.version !== "string" || !/^\d+\.\d+\.\d+$/.test(manifest.version) || typeof manifest.notice_fa !== "string") return;
+      const remote = manifest.version.split(".").map(Number);
+      const newer = remote.some((part, index) => part > current[index] && remote.slice(0, index).every((n, i) => n === current[i]));
+      const link = new URL(manifest.repository);
+      if (!newer || link.origin !== "https://github.com" || link.pathname !== "/mia22/ezpacket-beta-panel") return;
+      const banner = $("#releaseNotice"); banner.replaceChildren(document.createTextNode(`${manifest.notice_fa} `));
+      const anchor = document.createElement("a"); anchor.href = link.href; anchor.target = "_blank"; anchor.rel = "noopener noreferrer"; anchor.textContent = "مخزن کد"; banner.append(anchor); banner.classList.remove("hidden");
+    } catch { /* unavailable update metadata is optional */ }
+  }
   async function session() {
     try {
       const data = await request("/api/auth/session");
@@ -98,6 +113,8 @@
       state.permissions = new Set(data.permissions || []);
       state.csrf = data.csrf_token || null;
       showApp();
+      checkReleaseNotice();
+      if (!state.releasePolling) state.releasePolling = setInterval(checkReleaseNotice, 300000);
     } catch { showLogin(); }
   }
 
@@ -177,6 +194,25 @@
     $("#sidebar").classList.remove("open");
   }));
   document.querySelectorAll("[data-refresh]").forEach((button) => button.addEventListener("click", () => loadSection(button.dataset.refresh, true)));
+  $("#storeCredentialForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const credential = $("#storeCredential").value;
+    try { await request("/api/admin/store/submissions", { method: "POST", body: JSON.stringify({ credential }) }); $("#storeCredential").value = ""; state.cache.store = false; await loadStore(); showNotice("اعتبارنامه به‌صورت امن ثبت شد."); }
+    catch (failure) { showError(failure.message); }
+  });
+  $("#ultraPairForm")?.addEventListener("submit", async (event) => {
+    event.preventDefault(); const form=new FormData(event.currentTarget);
+    try { const result=await request("/api/admin/ultra/pairings",{method:"POST",body:JSON.stringify({name:form.get("name"),origin:form.get("origin")})}); $("#ultraPairCode").textContent=`Origin: ${result.origin}\nName: ${result.name}\nCode (one use, expires ${result.expires_at}): ${result.pairing_code}`; await loadUltra(); }
+    catch(failure){showError(failure.message)}
+  });
+  $("#ultraSharedForm")?.addEventListener("submit",async event=>{event.preventDefault();const values=Object.fromEntries(new FormData(event.currentTarget));for(const k of ["traffic_limit_gb","expire_days","concurrent_connections","speed_limit_mbps"])values[k]=Number(values[k]||0);try{const d=await request("/api/admin/ultra/settings",{method:"PUT",body:JSON.stringify({settings:values})});showNotice(`پروفایل مشترک نسخه ${d.version} ذخیره شد.`)}catch(e){showError(e.message)}});
+  $("#ultraApplyAll")?.addEventListener("click",async()=>{try{const d=await request("/api/admin/ultra/apply-all",{method:"POST",body:"{}"});const ok=(d.results||[]).filter(x=>x.status==="applied").length;const failed=(d.results||[]).filter(x=>x.status==="failed");$("#ultraApplyReport").textContent=`اعمال موفق: ${ok} · ناموفق: ${failed.length}${failed.length?" · "+failed.map(x=>`${x.name}: ${x.error}`).join("؛ "):""}`;await loadUltra()}catch(e){showError(e.message)}});
+  $("#storePayoutForm").addEventListener("submit", async (event) => {
+    event.preventDefault(); const form = new FormData(event.currentTarget);
+    try { await request("/api/admin/store/payout-profile", { method: "POST", body: JSON.stringify({ first_name: form.get("first_name"), last_name: form.get("last_name"), card_number: form.get("card_number") }) }); event.currentTarget.reset(); showNotice("اطلاعات با رمزگذاری ذخیره شد."); }
+    catch (failure) { showError(failure.message); }
+  });
+  ["#storeStatusFilter", "#storeAdminFilter"].forEach((selector) => $(selector).addEventListener("change", () => { state.pages.store = 1; state.cache.store = false; loadStore(); }));
 
   function activate(name) {
     state.section = name;
@@ -187,8 +223,154 @@
     activate(name);
     if (!force && state.cache[name]) return;
     state.cache[name] = true;
-    const loaders = { overview: loadOverview, users: loadUsers, products: loadProducts, orders: loadOrders, wallets: loadWallets, referrals: loadReferrals, payments: loadPayments, support: loadSupport, settings: loadSettings, audit: loadAudit, management: loadManagement };
+    const loaders = { overview: loadOverview, users: loadUsers, products: loadProducts, orders: loadOrders, wallets: loadWallets, referrals: loadReferrals, payments: loadPayments, support: loadSupport, settings: loadSettings, audit: loadAudit, store: loadStore, ultra: loadUltra, "api-tokens": loadApiTokens, management: loadManagement };
     if (loaders[name]) await loaders[name]();
+  }
+
+  async function loadStore() {
+    const box = $("#storeSubmissions"); loading(box);
+    try {
+      const page = state.pages.store || 1;
+      const query = new URLSearchParams();
+      query.set("page", String(page)); query.set("limit", String(state.pageSize));
+      if ($("#storeStatusFilter").value) query.set("status", $("#storeStatusFilter").value);
+      if (state.admin?.is_owner && $("#storeAdminFilter").value) query.set("admin_id", $("#storeAdminFilter").value);
+      const data = await request(`/api/admin/store/submissions${query.size ? `?${query}` : ""}`);
+      $("#storeMode").textContent = data.probe_mode === "configured" ? "کلاینت آزمون پیکربندی شده است؛ آزمون، اعمال زنده نیست." : "اتصال آزمون غیرفعال است؛ STORE_API_BASE_URL و STORE_API_ALLOWED_HOSTS معتبر لازم‌اند.";
+      const rows = data.submissions || [];
+      if (state.admin?.is_owner) {
+        const select = $("#storeAdminFilter"); const current = select.value;
+        select.innerHTML = '<option value="">همه مدیران</option>' + (data.quota || []).map((admin) => `<option value="${esc(admin.admin_id)}">${esc(admin.display_name)}</option>`).join("");
+        select.value = current;
+        const bulk = $("#storeProbeBulk"); bulk.classList.remove("hidden"); bulk.disabled = !rows.some((row) => row.status === "pending");
+        bulk.onclick = async () => { const ids = rows.filter((row) => row.status === "pending").map((row) => row.id); if (!ids.length) return; try { await request("/api/admin/store/submissions/probe", { method: "POST", body: JSON.stringify({ ids }) }); state.cache.store = false; await loadStore(); } catch (failure) { showError(failure.message); } };
+      }
+      const ownQuota = data.quota?.find((item) => String(item.admin_id) === String(state.admin?.id))?.approved_this_month || 0;
+      box.innerHTML = `<p>سهمیهٔ این ماه: ${Number(ownQuota).toLocaleString("fa-IR")} از ۱۰۰ تأیید UTC</p>${state.admin?.is_owner ? '<button class="secondary" type="button" id="storeBulkApply">اعمال تنظیمات مشترک روی انتخاب‌ها (حداکثر ۵۰)</button>' : ""}${rows.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>انتخاب</th><th>مدیر</th><th>شناسه</th><th>وضعیت</th><th>آزمون</th><th>زمان</th><th>عملیات</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${state.admin?.is_owner && row.status === "approved" ? `<input type="checkbox" data-store-select="${esc(row.id)}" aria-label="انتخاب ${esc(row.id)}">` : "—"}</td><td>${esc(row.admin_name || "خودم")}</td><td>${esc(row.id)}</td><td>${badge(row.status)}${row.service_status ? ` · سرویس: ${esc(row.service_status)}` : ""}</td><td>${esc(row.probe_message || row.probe_outcome)}</td><td>${date(row.submitted_at)}</td><td>${state.admin?.is_owner && row.status === "pending" ? `<button class="secondary small" data-store-probe="${esc(row.id)}">آزمون</button>` : "—"} ${state.admin?.is_owner && row.status === "approved" ? `<button class="secondary small" data-service-apply="${esc(row.id)}">${row.service_status ? "ویرایش/همگام‌سازی سرویس" : "ایجاد سرویس کاربر"}</button>` : ""} <button class="ghost small" data-service-detail="${esc(row.id)}">جزئیات سرویس</button> <button class="ghost small" data-store-history="${esc(row.id)}">سوابق</button></td></tr>`).join("")}</tbody></table></div>` : '<div class="empty">درخواستی ثبت نشده است.</div>'}`;
+      box.querySelectorAll("[data-service-apply]").forEach((button) => button.addEventListener("click", async () => {
+        try {
+          const id = button.dataset.serviceApply;
+          const options = await request(`/api/admin/store/submissions/${encodeURIComponent(id)}/inbounds`);
+          if (!options.inbounds?.length) throw new Error("inbound فعال و پشتیبانی‌شده‌ای وجود ندارد.");
+          const choices = options.inbounds.map((inbound) => `${inbound.id} (${inbound.name} · ${inbound.protocol})`).join("\n");
+          const inboundIds = String(window.prompt(`شناسهٔ یک یا چند inbound را با ویرگول وارد کنید. انتخاب باید صریح باشد:\n${choices}`, "") || "").split(",").map((value) => value.trim()).filter(Boolean);
+          if (!inboundIds.length) return;
+          const protocol = window.prompt("پروتکل", options.inbounds.find((item) => item.id === inboundIds[0])?.protocol || "vless"); if (!protocol) return;
+          const username = window.prompt("نام کاربری سرویس (برچسب کاربر/سرویس)", `service_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`); if (!username) return;
+          const askNumber = (label) => { const value = window.prompt(label, "0"); return value === null ? null : Number(value); };
+          const traffic_limit_gb = askNumber("سقف ترافیک به GB؛ صفر یعنی نامحدود"); if (traffic_limit_gb === null) return;
+          const expire_days = askNumber("روز اعتبار؛ صفر یعنی بدون انقضا"); if (expire_days === null) return;
+          const concurrent_connections = askNumber("تعداد اتصال همزمان؛ صفر یعنی بدون محدودیت"); if (concurrent_connections === null) return;
+          const speed_limit_mbps = askNumber("سرعت Mbps؛ صفر یعنی بدون محدودیت"); if (speed_limit_mbps === null) return;
+          const result = await request(`/api/admin/store/submissions/${encodeURIComponent(id)}/service`, { method: "POST", body: JSON.stringify({ inbound_ids, protocol, username, traffic_limit_gb, expire_days, concurrent_connections, speed_limit_mbps }) });
+          showNotice(result.message); state.cache.store = false; await loadStore();
+        } catch (failure) { showError(failure.message); }
+      }));
+      box.querySelectorAll("[data-service-detail]").forEach((button) => button.addEventListener("click", async () => { try { const data = await request(`/api/admin/store/submissions/${encodeURIComponent(button.dataset.serviceDetail)}/service`); const service = data.service; const target = $("#storeDetail"); target.replaceChildren(); target.classList.remove("hidden"); if (!service) { target.textContent = "هنوز سرویسی ثبت نشده است."; return; } const title = document.createElement("h3"); title.textContent = "جزئیات کاربر/سرویس Ultra"; target.append(title); for (const [label, value] of [["وضعیت اعمال", service.status], ["شناسه کاربر", service.user_id], ["شناسه اشتراک", service.subscription_id], ["تنظیمات", JSON.stringify(service.settings)], ["سوابق", (data.history || []).map((entry) => `${entry.event_type}: ${entry.note || entry.to_status}`).join(" · ")]]) { const p = document.createElement("p"); p.textContent = `${label}: ${value || "—"}`; target.append(p); } if (service.subscription_url) { const p = document.createElement("p"); const link = document.createElement("a"); link.href = service.subscription_url; link.textContent = "نمایش/بازکردن URL اشتراک محرمانه"; link.target = "_blank"; link.rel = "noopener noreferrer"; p.append(link); target.append(p); } } catch (failure) { showError(failure.message); } }));
+      $("#storeBulkApply")?.addEventListener("click", async () => { const ids = [...box.querySelectorAll("[data-store-select]:checked")].map((input) => input.dataset.storeSelect); if (!ids.length || ids.length > 50) { showError("یک تا ۵۰ submission تأییدشده را انتخاب کنید."); return; } const ask = (label) => { const value = window.prompt(label, "0"); return value === null ? null : Number(value); }; const traffic_limit_gb = ask("سقف ترافیک مشترک GB؛ صفر یعنی نامحدود"); if (traffic_limit_gb === null) return; const expire_days = ask("روز اعتبار مشترک؛ صفر یعنی بدون انقضا"); if (expire_days === null) return; const concurrent_connections = ask("اتصال همزمان مشترک؛ صفر یعنی نامحدود"); if (concurrent_connections === null) return; const speed_limit_mbps = ask("سرعت مشترک Mbps؛ صفر یعنی نامحدود"); if (speed_limit_mbps === null) return; const items = []; for (const id of ids) { try { const options = await request(`/api/admin/store/submissions/${encodeURIComponent(id)}/inbounds`); const choices = options.inbounds.map((inbound) => `${inbound.id} (${inbound.name} · ${inbound.protocol})`).join("\n"); const selected = window.prompt(`برای ${id}، inboundهای همان credential (با ویرگول):\n${choices}`, ""); if (selected === null) return; const inbound_ids = selected.split(",").map((value) => value.trim()).filter(Boolean); if (!inbound_ids.length) return; const protocol = options.inbounds.find((item) => item.id === inbound_ids[0])?.protocol; if (!protocol || inbound_ids.some((inboundId) => options.inbounds.find((item) => item.id === inboundId)?.protocol !== protocol)) { showError(`پروتکل inboundهای ${id} یکسان نیست.`); return; } items.push({ id, config: { inbound_ids, protocol, username: `service_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`, traffic_limit_gb, expire_days, concurrent_connections, speed_limit_mbps } }); } catch (failure) { showError(failure.message); return; } } try { const result = await request("/api/admin/store/submissions/service/bulk", { method: "POST", body: JSON.stringify({ items }) }); showNotice((result.results || []).map((item) => `${item.id}: ${item.status} (${item.message})`).join(" · ")); state.cache.store = false; await loadStore(); } catch (failure) { showError(failure.message); } });
+      box.querySelectorAll("[data-store-probe]").forEach((button) => button.addEventListener("click", async () => { try { await request(`/api/admin/store/submissions/${encodeURIComponent(button.dataset.storeProbe)}/probe`, { method: "POST", body: "{}" }); state.cache.store = false; await loadStore(); } catch (failure) { showError(failure.message); } }));
+      box.querySelectorAll("[data-store-history]").forEach((button) => button.addEventListener("click", async () => { try { const result = await request(`/api/admin/store/submissions/${encodeURIComponent(button.dataset.storeHistory)}/history`); showNotice((result.history || []).map((entry) => `${entry.event_type}: ${entry.to_status}`).join(" · ") || "سابقه‌ای ثبت نشده است."); } catch (failure) { showError(failure.message); } }));
+      const nav = document.createElement("div"); nav.className = "actions"; nav.style.marginTop = "14px";
+      nav.innerHTML = `<button class="ghost small" data-store-prev ${page <= 1 ? "disabled" : ""}>صفحه قبل</button><span class="muted small" style="padding:9px">صفحه ${page.toLocaleString("fa-IR")} از ${Math.max(1, Number(data.pages || 0)).toLocaleString("fa-IR")}</span><button class="ghost small" data-store-next ${page >= Number(data.pages || 0) ? "disabled" : ""}>صفحه بعد</button>`;
+      box.appendChild(nav);
+      nav.querySelector("[data-store-prev]").onclick = () => { if (page > 1) { state.pages.store = page - 1; state.cache.store = false; loadStore(); } };
+      nav.querySelector("[data-store-next]").onclick = () => { if (page < Number(data.pages || 0)) { state.pages.store = page + 1; state.cache.store = false; loadStore(); } };
+      if (state.admin?.is_owner) {
+        const report = await request("/api/admin/store/report"); const target = $("#storeOwnerReport"); target.classList.remove("hidden");
+        target.innerHTML = `<h3>گزارش تعداد درخواست‌ها</h3><p class="muted small">این آمار مالی یا محاسبهٔ پرداختی نیست.</p><div class="table-wrap"><table class="table"><thead><tr><th>مدیر</th><th>کل</th><th>در انتظار</th><th>تأیید</th><th>رد</th><th>این ماه</th><th>اطلاعات پرداخت</th></tr></thead><tbody>${(report.report || []).map((row) => `<tr><td>${esc(row.display_name)}</td><td>${row.submissions || 0}</td><td>${row.pending || 0}</td><td>${row.approved || 0}</td><td>${row.rejected || 0}</td><td>${row.approved_this_month || 0}/۱۰۰</td><td><button class="ghost small" data-payout-admin="${esc(row.admin_id)}">فقط مالک</button></td></tr>`).join("")}</tbody></table></div>`;
+        target.querySelectorAll("[data-payout-admin]").forEach((button) => button.addEventListener("click", async () => { try { const result = await request(`/api/admin/store/payout-profile/${encodeURIComponent(button.dataset.payoutAdmin)}`); const profile = result.profile; showNotice(profile ? `${profile.first_name} ${profile.last_name} · ${profile.card_number}` : "اطلاعاتی ثبت نشده است."); } catch (failure) { showError(failure.message); } }));
+      }
+    } catch (failure) { showError(failure.message); empty(box, "دریافت درخواست‌ها ناموفق بود."); }
+  }
+
+
+  async function loadApiTokens() {
+    const statsBox = $("#apiTokenStats"), labelBox = $("#apiLabelBox"), tokenBox = $("#apiTokenBox"), profileBox = $("#apiProfileForm");
+    try {
+      const status = state.apiTokenStatus || "";
+      const [summary, labelsData, profileData, tokensData, usersData] = await Promise.all([
+        request("/api/admin/api-tokens/summary"),
+        request("/api/admin/api-tokens/labels"),
+        request("/api/admin/api-tokens/profile"),
+        request(`/api/admin/api-tokens?status=${encodeURIComponent(status)}`),
+        request("/api/admin/users?limit=100").catch(() => ({ users: [] })),
+      ]);
+      const counts = summary.counts || {};
+      const stat = (label, value) => `<div class="card stat"><span class="muted small">${label}</span><strong>${Number(value || 0).toLocaleString("fa-IR")}</strong></div>`;
+      statsBox.innerHTML = stat("کل APIها", summary.total) + stat("ساخته‌شده", counts.created) + stat("کانفیگ‌شده", counts.configured) + stat("فروخته‌شده", counts.sold) + stat("منقضی", counts.expired) + stat("خراب", counts.broken) + (summary.by_instance || []).map((p) => `<div class="card stat"><span class="muted small">پنل ${esc(p.name)}</span><strong>${Number(p.count || 0).toLocaleString("fa-IR")}</strong></div>`).join("") + (summary.by_label || []).filter((l) => Number(l.count || 0) > 0).map((l) => `<div class="card stat"><span class="muted small">مدیر ${esc(l.name)}</span><strong>${Number(l.count || 0).toLocaleString("fa-IR")}</strong></div>`).join("");
+      const labels = labelsData.labels || [];
+      labelBox.innerHTML = labels.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>نام مدیر</th><th>APIها</th><th>وضعیت</th><th></th></tr></thead><tbody>${labels.map((l) => `<tr><td>${esc(l.name)}</td><td>${Number(l.token_count || 0).toLocaleString("fa-IR")}</td><td>${l.active ? '<span class="badge green">فعال</span>' : '<span class="badge red">غیرفعال</span>'}</td><td>${l.active ? `<button class="ghost small" data-label-disable="${esc(l.id)}">غیرفعال</button>` : ""}</td></tr>`).join("")}</tbody></table></div>` : '<div class="empty">هنوز نامی ثبت نشده است.</div>';
+      labelBox.querySelectorAll("[data-label-disable]").forEach((b) => b.onclick = async () => { if (!confirm("این نام مدیر غیرفعال شود؟")) return; try { await request(`/api/admin/api-tokens/labels/${encodeURIComponent(b.dataset.labelDisable)}`, { method: "DELETE" }); showNotice("نام مدیر غیرفعال شد."); await loadApiTokens(); } catch (e) { showError(e.message); } });
+      const settings = profileData.settings || {};
+      for (const field of ["protocol", "server", "traffic_limit_gb", "expire_days", "concurrent_connections", "speed_limit_mbps"]) if (profileBox?.elements[field] && settings[field] !== undefined && settings[field] !== null) profileBox.elements[field].value = settings[field];
+      $("#apiProfileMeta").textContent = Number(profileData.version || 0) > 0 ? `نسخهٔ قالب: ${Number(profileData.version).toLocaleString("fa-IR")} · ${date(profileData.updated_at)}` : "قالب هنوز ذخیره نشده است.";
+      const tokens = tokensData.tokens || [];
+      const users = usersData.users || [];
+      tokenBox.innerHTML = tokens.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>نام</th><th>مدیر</th><th>پنل</th><th>وضعیت</th><th>خریدار</th><th>ساخته‌شده</th><th>عملیات</th></tr></thead><tbody>${tokens.map((t) => {
+        const sellable = t.status === "configured";
+        const configurable = t.status === "created" || t.status === "configured";
+        return `<tr><td>${esc(t.name)}<br><span class="muted small">${esc(t.id)}</span></td><td>${esc(t.label_name)}</td><td>${esc(t.instance_name || "")}</td><td>${badge(t.status)}</td><td>${t.sold_telegram_id ? esc(t.sold_username || t.sold_telegram_id) : "—"}</td><td>${date(t.created_at)}</td><td>${configurable ? `<button class="secondary small" data-api-apply="${esc(t.id)}">اعمال قالب</button> ` : ""}${sellable ? `<select data-api-sell-user="${esc(t.id)}" aria-label="کاربر"><option value="">کاربر…</option>${users.map((u) => `<option value="${esc(u.id)}">${esc(u.username || u.first_name || u.telegram_id)}</option>`).join("")}</select><button class="secondary small" data-api-sell="${esc(t.id)}">فروش</button> ` : ""}${t.status !== "sold" && t.status !== "broken" ? `<button class="ghost small" data-api-status="broken" data-api-id="${esc(t.id)}">خراب</button> ` : ""}${t.status !== "sold" && t.status !== "expired" ? `<button class="ghost small" data-api-status="expired" data-api-id="${esc(t.id)}">منقضی</button> ` : ""}${t.status === "broken" || t.status === "expired" ? `<button class="ghost small" data-api-status="created" data-api-id="${esc(t.id)}">بازگردانی</button>` : ""}</td></tr>`;
+      }).join("")}</tbody></table></div>` : '<div class="empty">APIی ثبت نشده است.</div>';
+      const provisionLabels = { pending: "در انتظار ساخت", provisioning: "در حال ساخت", provisioned: "ساخته شد", failed: "خطا؛ قابل بازیابی", uncertain: "نتیجه نامشخص؛ بازیابی با همان کلید" };
+      const deliveryLabels = { not_sent: "ارسال نشده", pending: "در انتظار ارسال خصوصی", sending: "در حال ارسال", sent: "ارسال شد", failed: "رد شد؛ ارسال دوباره مجاز است", uncertain: "نتیجه نامشخص؛ پیام خریدار را بررسی کنید" };
+      tokenBox.querySelectorAll("tbody tr").forEach((row, index) => {
+        const t = tokens[index];
+        if (t?.status !== "sold") return;
+        const progress = document.createElement("div");
+        progress.className = "muted small";
+        progress.textContent = `Ultra: ${provisionLabels[t.provision_status] || "—"} · ارسال خصوصی: ${deliveryLabels[t.delivery_status] || "—"}${t.delivery_status === "uncertain" ? "؛ تکرار خودکار انجام نمی‌شود" : ""}`;
+        row.cells[3]?.appendChild(progress);
+        if (t.sale_error) {
+          const errorCode = document.createElement("div");
+          errorCode.className = "muted small";
+          errorCode.textContent = `کد: ${t.sale_error}`;
+          row.cells[3]?.appendChild(errorCode);
+        }
+        const updatedAt = Date.parse(t.sale_updated_at || "");
+        const staleProvision = t.provision_status === "provisioning" && (!Number.isFinite(updatedAt) || Date.now() - updatedAt > 60_000);
+        if (["pending", "failed", "uncertain"].includes(t.provision_status) || staleProvision) {
+          const button = document.createElement("button");
+          button.className = "secondary small";
+          button.type = "button";
+          button.dataset.tokenProvisionRetry = t.id;
+          button.textContent = "بازیابی ساخت Ultra";
+          row.cells[6]?.appendChild(button);
+        }
+        if (["pending", "failed"].includes(t.delivery_status)) {
+          const button = document.createElement("button");
+          button.className = "secondary small";
+          button.type = "button";
+          button.dataset.tokenDeliveryRetry = t.id;
+          button.textContent = t.delivery_status === "failed" ? "تلاش دوباره برای ارسال خصوصی" : "ارسال خصوصی";
+          row.cells[6]?.appendChild(button);
+        }
+      });
+      tokenBox.querySelectorAll("[data-api-apply]").forEach((b) => b.onclick = async () => { try { await request(`/api/admin/api-tokens/${encodeURIComponent(b.dataset.apiApply)}/apply`, { method: "POST", body: "{}" }); showNotice("قالب اعمال شد."); await loadApiTokens(); } catch (e) { showError(e.message); } });
+      tokenBox.querySelectorAll("[data-api-sell]").forEach((b) => b.onclick = async () => { const select = tokenBox.querySelector(`[data-api-sell-user="${CSS.escape(b.dataset.apiSell)}"]`); const userId = select?.value || ""; if (!userId) { showError("کاربر خریدار را انتخاب کنید."); return; } try { await request(`/api/admin/api-tokens/${encodeURIComponent(b.dataset.apiSell)}/sell`, { method: "POST", body: JSON.stringify({ user_id: userId }) }); showNotice("API به کاربر فروخته شد."); await loadApiTokens(); } catch (e) { showError(e.message); } });
+      tokenBox.querySelectorAll("[data-token-provision-retry]").forEach((b) => b.onclick = async () => { try { await request(`/api/admin/api-tokens/${encodeURIComponent(b.dataset.tokenProvisionRetry)}/retry-provision`, { method: "POST", body: "{}" }); showNotice("وضعیت ساخت و ارسال به‌روزرسانی شد."); await loadApiTokens(); } catch (e) { showError(e.message); } });
+      tokenBox.querySelectorAll("[data-token-delivery-retry]").forEach((b) => b.onclick = async () => { try { await request(`/api/admin/api-tokens/${encodeURIComponent(b.dataset.tokenDeliveryRetry)}/retry-delivery`, { method: "POST", body: "{}" }); showNotice("وضعیت ارسال خصوصی به‌روزرسانی شد."); await loadApiTokens(); } catch (e) { showError(e.message); } });
+      tokenBox.querySelectorAll("[data-api-status]").forEach((b) => b.onclick = async () => { try { await request(`/api/admin/api-tokens/${encodeURIComponent(b.dataset.apiId)}/status`, { method: "POST", body: JSON.stringify({ status: b.dataset.apiStatus }) }); await loadApiTokens(); } catch (e) { showError(e.message); } });
+      const labelForm = $("#apiLabelForm");
+      if (labelForm && !labelForm.dataset.bound) { labelForm.dataset.bound = "1"; labelForm.onsubmit = async (e) => { e.preventDefault(); const name = String(new FormData(labelForm).get("name") || "").trim(); if (!name) return; try { await request("/api/admin/api-tokens/labels", { method: "POST", body: JSON.stringify({ name }) }); labelForm.reset(); showNotice("نام مدیر ذخیره شد."); await loadApiTokens(); } catch (failure) { showError(failure.message); } }; }
+      if (!profileBox?.dataset.bound) { if (profileBox) profileBox.dataset.bound = "1"; profileBox.onsubmit = async (e) => { e.preventDefault(); const form = new FormData(profileBox); const settings = { protocol: String(form.get("protocol") || "vless"), server: String(form.get("server") || "Beta").trim() || "Beta" }; for (const field of ["traffic_limit_gb", "expire_days", "concurrent_connections", "speed_limit_mbps"]) { const raw = String(form.get(field) ?? "").trim(); if (raw !== "") settings[field] = field === "traffic_limit_gb" ? Number(raw) : Math.trunc(Number(raw)); } try { await request("/api/admin/api-tokens/profile", { method: "PUT", body: JSON.stringify({ settings }) }); showNotice("قالب پیش‌فرض ذخیره شد."); await loadApiTokens(); } catch (failure) { showError(failure.message); } }; }
+      const filters = $("#apiStatusFilter");
+      if (filters) { filters.value = status; filters.onchange = () => { state.apiTokenStatus = filters.value; loadApiTokens(); }; }
+      const auto = $("#apiAutoSetup");
+      if (auto) auto.onclick = async () => { if (!confirm("قالب پیش‌فرض روی همهٔ APIهای ساخته‌شده/کانفیگ‌شده اعمال شود؟")) return; try { const r = await request("/api/admin/api-tokens/auto-setup", { method: "POST", body: "{}" }); showNotice(`${Number(r.applied || 0).toLocaleString("fa-IR")} API کانفیگ شد.`); await loadApiTokens(); } catch (e) { showError(e.message); } };
+    } catch (e) { showError(e.message); empty(statsBox, "دریافت وضعیت API Token ناموفق بود"); }
+  }
+
+  async function loadUltra() {
+    const box=$("#ultraInstances"); if(!box)return; loading(box);
+    try { const [data,profile]=await Promise.all([request("/api/admin/ultra/instances"),request("/api/admin/ultra/settings")]); const rows=data.instances||[]; const form=$("#ultraSharedForm"); if(form) for(const [key,value] of Object.entries(profile.settings||{})) if(form.elements[key]) form.elements[key].value=value;
+      if(!rows.length){empty(box,"هیچ Ultra متصل نیست","origin و نام دقیق را ثبت و کد را در صفحه Token همان Ultra وارد کنید.");return}
+      box.innerHTML=rows.map(r=>`<article class="card" style="margin-top:12px"><h3>${esc(r.name)} <span class="muted small">${esc(r.status)} · ${esc(r.apply_status?.status||"اعمال‌نشده")}</span></h3><p class="muted">${esc(r.origin)} · شناسه ${esc(r.instance_id)} · ثبت ${esc(r.created_at)} · نسخه ارسالی ${esc(String(r.apply_status?.attempted_version??"—"))} · نسخه اعمال‌شده ${esc(String(r.apply_status?.applied_version??r.settings_version))}${r.apply_status?.error_code?` · خطا ${esc(r.apply_status.error_code)}`:""}${r.status==="revoke_pending"?" · لغو در انتظار تأیید؛ برای تلاش دوباره دکمه را بزنید.":""}</p><form data-panel-form="${esc(r.id)}" class="grid two"><label>Inboundهای این پنل (چند مورد مجاز)<select name="inbound_ids" multiple required size="4"><option value="">در حال دریافت گزینه‌ها…</option></select></label><div class="muted small">مقادیر زیر از پروفایل مشترک به ارث می‌رسند و فقط در فرم پروفایل مشترک قابل تغییرند.<p data-inherited="${esc(r.id)}"></p></div><div class="actions"><button type="button" class="secondary" data-panel-save="${esc(r.id)}">ذخیره نگاشت inbound</button><button type="button" class="primary" data-panel-apply="${esc(r.id)}">اعمال پروفایل مشترک روی این پنل</button></div></form><form data-user-form="${esc(r.id)}" class="toolbar"><input name="username" required maxlength="40" placeholder="نام کاربری برای کاربر جدید"><button class="secondary">ساخت کاربر با پروفایل مرکزی</button></form><button type="button" class="danger-btn" data-ultra-revoke="${esc(r.id)}">لغو اتصال</button><pre data-ultra-result="${esc(r.id)}"></pre></article>`).join("");
+      for(const r of rows){const form=box.querySelector(`[data-panel-form="${CSS.escape(r.id)}"]`);const select=form.elements.inbound_ids;if(r.status!=="active"){select.disabled=true;form.querySelectorAll("button").forEach(button=>button.disabled=true)}else try{const d=await request(`/api/admin/ultra/instances/${encodeURIComponent(r.id)}/inbounds`);const enabled=(d.inbounds||[]).filter(x=>x.enabled);select.innerHTML=enabled.map(x=>`<option value="${esc(x.id)}">${esc(x.name)} (${esc(x.protocol)})</option>`).join("");const saved=r.settings?.inbound_ids||(r.settings?.inbound_id?[r.settings.inbound_id]:[]);for(const option of select.options)option.selected=saved.includes(option.value);if(saved.some(id=>!enabled.some(x=>String(x.id)===String(id)))){const invalid=saved.filter(id=>!enabled.some(x=>String(x.id)===String(id)));box.querySelector(`[data-ultra-result="${CSS.escape(r.id)}"]`).textContent=`Inbound ذخیره‌شده نامعتبر/غیرفعال: ${invalid.join(", ")}؛ نگاشت را اصلاح کنید.`}}catch(e){select.innerHTML="<option value=\"\">دریافت inbound ناموفق</option>"}box.querySelector(`[data-inherited="${CSS.escape(r.id)}"]`).textContent=Object.entries(profile.settings||{}).map(([k,v])=>`${k}: ${v}`).join(" · ")||"پروفایل مشترک هنوز تنظیم نشده است.";}
+      box.querySelectorAll("[data-panel-save]").forEach(b=>b.onclick=async()=>{const f=box.querySelector(`[data-panel-form="${CSS.escape(b.dataset.panelSave)}"]`);const inbound_ids=[...f.elements.inbound_ids.selectedOptions].map(o=>o.value);if(!inbound_ids.length){showError("حداقل یک inbound فعال از همین پنل را انتخاب کنید.");return}try{await request(`/api/admin/ultra/instances/${encodeURIComponent(b.dataset.panelSave)}/settings`,{method:"PUT",body:JSON.stringify({inbound_ids})});showNotice("نگاشت inbound این پنل ذخیره شد.");await loadUltra()}catch(e){showError(e.message)}});
+      box.querySelectorAll("[data-panel-apply]").forEach(b=>b.onclick=async()=>{try{await request(`/api/admin/ultra/instances/${encodeURIComponent(b.dataset.panelApply)}/settings`,{method:"POST",body:"{}"});showNotice("تنظیمات این پنل اعمال شد.");await loadUltra()}catch(e){showError(e.message)}});
+      box.querySelectorAll("[data-user-form]").forEach(f=>f.onsubmit=async ev=>{ev.preventDefault();try{const created=await request(`/api/admin/ultra/instances/${encodeURIComponent(f.dataset.userForm)}/users`,{method:"POST",body:JSON.stringify({username:new FormData(f).get("username")})});const out=box.querySelector(`[data-ultra-result="${CSS.escape(f.dataset.userForm)}"]`);out.textContent=`کاربر ساخته شد: ${created.username||""} · ${created.subscription_url||""}`;f.reset()}catch(e){showError(e.message)}});
+      box.querySelectorAll("[data-ultra-revoke]").forEach(b=>b.onclick=async()=>{if(b.closest("article")?.querySelector("h3")?.textContent.includes("revoked"))return;if(b.closest("article")?.querySelector("h3")?.textContent.includes("revoke_pending")||confirm("اتصال این پنل را لغو می‌کنید؟")){try{await request(`/api/admin/ultra/instances/${encodeURIComponent(b.dataset.ultraRevoke)}/revoke`,{method:"POST",body:"{}"});await loadUltra()}catch(e){showError(`لغو تأیید نشد؛ توکن برای تلاش دوباره نگه داشته شد: ${e.message}`);await loadUltra()}}});
+    }catch(e){showError(e.message)}
   }
 
   async function loadOverview() {
